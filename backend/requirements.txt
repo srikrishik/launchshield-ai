@@ -6,6 +6,7 @@ certifi==2026.11.20
 click==8.5.1
 colorama==0.4.6
 fastapi==0.165.0
+email-validator==2.2.0
 h11==0.16.0
 httpcore==1.0.9
 httptools==0.9.0
@@ -21,9 +22,11 @@ psycopg[binary]==3.3.9
 pydantic==2.14.4
 pydantic-settings==2.16.3
 pydantic_core==2.50.5
+pwdlib[argon2]==0.3.0
 Pygments==2.21.0
 pytest==9.2.0
 python-dotenv==1.2.4
+PyJWT==2.10.1
 PyYAML==6.0.4
 SQLAlchemy==2.1.9
 starlette==1.10.0

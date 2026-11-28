@@ -6,6 +6,7 @@ from fastapi import FastAPI
 
 from app.core.config import get_settings
 from app.db.session import dispose_engine
+from app.auth.router import router as auth_router
 
 
 class ApplicationInfo(TypedDict):
@@ -34,6 +35,7 @@ app = FastAPI(
     debug=settings.debug,
     lifespan=lifespan,
 )
+app.include_router(auth_router)
 
 
 @app.get("/", tags=["application"])
