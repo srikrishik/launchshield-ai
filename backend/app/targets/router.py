@@ -1,0 +1,283 @@
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.auth.dependencies import get_current_user
+from app.db.session import get_db_session
+from app.models.project import Project
+from app.models.project_target import ProjectTarget
+from app.models.user import User
+from app.models.verification_challenge import VerificationChallenge
+from app.targets.challenge_schemas import (
+    ChallengeCreate,
+    ChallengeCancellationResponse,
+    ChallengeCreationResponse,
+    ChallengeStatusResponse,
+)
+from app.targets.challenge_service import (
+    ChallengeCreationLimitError,
+    ChallengeNotCancellableError,
+    DatabaseOperationError,
+    DuplicatePendingChallengeError,
+    ResourceNotFoundError,
+    cancel_challenge,
+    create_challenge,
+    get_challenge_status,
+)
+from app.targets.schemas import ProjectTargetCreate, ProjectTargetResponse
+
+router = APIRouter(
+    prefix="/projects/{project_id}/targets",
+    tags=["targets"],
+)
+
+
+def _database_error(session: Session) -> HTTPException:
+    session.rollback()
+    return HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Database operation failed.",
+    )
+
+
+def _get_owned_project(
+    project_id: UUID,
+    current_user: User,
+    session: Session,
+) -> Project:
+    try:
+        project = session.scalar(
+            select(Project).where(
+                Project.id == project_id,
+                Project.owner_id == current_user.id,
+            )
+        )
+    except SQLAlchemyError:
+        raise _database_error(session) from None
+
+    if project is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project not found.",
+        )
+    return project
+
+
+def _find_existing_target(
+    session: Session,
+    project_id: UUID,
+    hostname: str,
+) -> ProjectTarget | None:
+    return session.scalar(
+        select(ProjectTarget).where(
+            ProjectTarget.project_id == project_id,
+            ProjectTarget.hostname == hostname,
+        )
+    )
+
+
+@router.post(
+    "",
+    response_model=ProjectTargetResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_project_target(
+    project_id: UUID,
+    payload: ProjectTargetCreate,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_db_session),
+) -> ProjectTarget:
+    project = _get_owned_project(project_id, current_user, session)
+
+    try:
+        existing = _find_existing_target(session, project.id, payload.hostname)
+    except SQLAlchemyError:
+        raise _database_error(session) from None
+
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Project target already exists.",
+        )
+
+    target = ProjectTarget(
+        project_id=project.id,
+        hostname=payload.hostname,
+    )
+    session.add(target)
+
+    try:
+        session.flush()
+        session.refresh(target)
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        try:
+            exact_target = _find_existing_target(
+                session,
+                project.id,
+                payload.hostname,
+            )
+        except SQLAlchemyError:
+            raise _database_error(session) from None
+
+        if exact_target is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Project target already exists.",
+            )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database operation failed.",
+        )
+    except SQLAlchemyError:
+        raise _database_error(session) from None
+
+    return target
+
+
+@router.get("", response_model=list[ProjectTargetResponse])
+def list_project_targets(
+    project_id: UUID,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_db_session),
+) -> list[ProjectTarget]:
+    project = _get_owned_project(project_id, current_user, session)
+
+    try:
+        targets = session.scalars(
+            select(ProjectTarget)
+            .where(ProjectTarget.project_id == project.id)
+            .order_by(ProjectTarget.created_at.desc(), ProjectTarget.id)
+        ).all()
+    except SQLAlchemyError:
+        raise _database_error(session) from None
+
+    return list(targets)
+
+
+@router.post(
+    "/{target_id}/challenges",
+    response_model=ChallengeCreationResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_verification_challenge(
+    project_id: UUID,
+    target_id: UUID,
+    payload: ChallengeCreate,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_db_session),
+) -> dict:
+    try:
+        challenge, raw_token = create_challenge(
+            session,
+            project_id,
+            target_id,
+            current_user.id,
+            payload.method,
+        )
+    except ResourceNotFoundError as error:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(error),
+        ) from None
+    except DuplicatePendingChallengeError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A pending challenge already exists for this verification method.",
+        ) from None
+    except ChallengeCreationLimitError:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Challenge creation limit exceeded.",
+        ) from None
+    except DatabaseOperationError:
+        raise _database_error(session) from None
+
+    if payload.method == "dns_txt":
+        instructions = {
+            "record_name": f"_launchshield-verify.{challenge.target.hostname}",
+            "txt_value": f"launchshield={raw_token}",
+        }
+    else:
+        instructions = {
+            "verification_url": (
+                f"https://{challenge.target.hostname}"
+                "/.well-known/launchshield-verification"
+            ),
+            "token": raw_token,
+        }
+
+    return {
+        "id": challenge.id,
+        "target_id": challenge.target_id,
+        "method": challenge.method,
+        "status": challenge.status,
+        "created_at": challenge.created_at,
+        "expires_at": challenge.expires_at,
+        "instructions": instructions,
+    }
+
+
+@router.get(
+    "/{target_id}/challenges/{challenge_id}",
+    response_model=ChallengeStatusResponse,
+)
+def get_verification_challenge_status(
+    project_id: UUID,
+    target_id: UUID,
+    challenge_id: UUID,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_db_session),
+) -> dict:
+    try:
+        return get_challenge_status(
+            session,
+            project_id,
+            target_id,
+            challenge_id,
+            current_user.id,
+        )
+    except ResourceNotFoundError as error:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(error),
+        ) from None
+    except DatabaseOperationError:
+        raise _database_error(session) from None
+
+
+@router.post(
+    "/{target_id}/challenges/{challenge_id}/cancel",
+    response_model=ChallengeCancellationResponse,
+)
+def cancel_verification_challenge(
+    project_id: UUID,
+    target_id: UUID,
+    challenge_id: UUID,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_db_session),
+) -> VerificationChallenge:
+    try:
+        return cancel_challenge(
+            session,
+            project_id,
+            target_id,
+            challenge_id,
+            current_user.id,
+        )
+    except ResourceNotFoundError as error:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(error),
+        ) from None
+    except ChallengeNotCancellableError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Challenge is no longer pending.",
+        ) from None
+    except DatabaseOperationError:
+        raise _database_error(session) from None

@@ -9,6 +9,7 @@ from sqlalchemy.types import Uuid
 from app.db.base import Base
 
 if TYPE_CHECKING:
+    from app.models.project_target import ProjectTarget
     from app.models.user import User
 
 
@@ -45,3 +46,6 @@ class Project(Base):
         server_default=func.now(),
     )
     owner: Mapped["User"] = relationship(back_populates="projects")
+    targets: Mapped[list["ProjectTarget"]] = relationship(
+        back_populates="project",
+    )

@@ -8,6 +8,7 @@ from app.core.config import get_settings
 from app.db.session import dispose_engine
 from app.auth.router import router as auth_router
 from app.projects.router import router as projects_router
+from app.targets.router import router as targets_router
 
 
 class ApplicationInfo(TypedDict):
@@ -38,6 +39,7 @@ app = FastAPI(
 )
 app.include_router(auth_router)
 app.include_router(projects_router)
+app.include_router(targets_router)
 
 
 @app.get("/", tags=["application"])
