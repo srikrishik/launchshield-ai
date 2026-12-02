@@ -18,6 +18,7 @@ from app.targets.verification_contracts import (
     ValidProof,
     VerificationOutcome,
 )
+from app.targets.network_safety import ValidatedAddressSnapshot
 
 
 def test_verification_outcomes_are_typed_and_constructible() -> None:
@@ -76,15 +77,16 @@ class FakeDnsResolver:
 class FakePinnedHttpsClient:
     def __init__(self) -> None:
         self.hostname: str | None = None
-        self.addresses = ()
+        self.snapshot: ValidatedAddressSnapshot | None = None
 
     def fetch_verification_file(
         self,
-        hostname: str,
-        validated_addresses: Sequence[IPAddress],
+        *,
+        canonical_hostname: str,
+        snapshot: ValidatedAddressSnapshot,
     ) -> PinnedHttpResponse:
-        self.hostname = hostname
-        self.addresses = tuple(validated_addresses)
+        self.hostname = canonical_hostname
+        self.snapshot = snapshot
         return PinnedHttpResponse(status_code=200, body=b"proof")
 
 
@@ -104,15 +106,21 @@ def test_resolver_protocol_contract_with_fake() -> None:
 
 def test_pinned_https_protocol_is_narrow_and_returns_bounded_body() -> None:
     client: PinnedHttpsClient = FakePinnedHttpsClient()
-    addresses = (ip_address("1.1.1.1"),)
+    snapshot = ValidatedAddressSnapshot(
+        ipv4_addresses=(ip_address("1.1.1.1"),),
+        ipv6_addresses=(),
+    )
 
     assert isinstance(client, PinnedHttpsClient)
-    response = client.fetch_verification_file("example.com", addresses)
+    response = client.fetch_verification_file(
+        canonical_hostname="example.com",
+        snapshot=snapshot,
+    )
 
     assert response.status_code == 200
     assert response.body == b"proof"
     assert client.hostname == "example.com"
-    assert client.addresses == addresses
+    assert client.snapshot is snapshot
 
 
 def test_pinned_http_response_accepts_body_at_configured_limit() -> None:
