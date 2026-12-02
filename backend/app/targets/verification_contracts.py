@@ -1,7 +1,11 @@
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv6Address
 from typing import Literal, Protocol, TypeAlias, runtime_checkable
+
+if TYPE_CHECKING:
+    from app.targets.network_safety import ValidatedAddressSnapshot
 
 
 IPAddress: TypeAlias = IPv4Address | IPv6Address
@@ -106,10 +110,9 @@ class PinnedHttpsClient(Protocol):
 
     def fetch_verification_file(
         self,
-        # A canonical hostname only; not a URL, host:port, IP literal, or
-        # caller-selected destination. Validate before resolving/connecting.
-        hostname: str,
-        validated_addresses: Sequence[IPAddress],
+        *,
+        canonical_hostname: str,
+        snapshot: "ValidatedAddressSnapshot",
     ) -> PinnedHttpResponse:
         """Fetch ``/.well-known/launchshield-verification`` over HTTPS."""
         ...
