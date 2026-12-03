@@ -4,7 +4,7 @@ LaunchShield AI is an AI-powered cybersecurity assessment and remediation assist
 
 ## Project status
 
-LaunchShield AI is in early development as an MVP foundation. The current implementation includes a minimal FastAPI backend and a React frontend with a backend health check. Authentication, project management, PostgreSQL persistence, background jobs, security scanners, AI assessment, and the security dashboard are planned functionality and are not yet implemented.
+LaunchShield AI is an MVP foundation. The backend currently implements authentication, owner-scoped project management, PostgreSQL persistence, target registration, and DNS/HTTP domain-control verification. The React frontend currently provides a backend health check. Background jobs, Celery workers, scanner integrations, AI assessment, and the security dashboard are not yet implemented.
 
 **License:** [MIT License](LICENSE)
 
@@ -26,21 +26,23 @@ LaunchShield AI will never claim that a system is completely secure merely becau
 - FastAPI
 - Pydantic
 - SQLAlchemy
+- PostgreSQL
 - React
 - Vite
 - Tailwind CSS 4
 
 ## Planned integrations
 
-The following integrations are planned for future development and are not implemented in the current foundation:
+The following runtime integrations are planned for future development and are not implemented:
 
-- PostgreSQL
-- Celery and Redis
+- Celery and Redis-backed background jobs
 - Docker-isolated scanner workers
 - OWASP ZAP
 - Gitleaks
 - OSV-Scanner
 - Gemini or another suitable AI provider
+
+Redis URL configuration is available as an optional setting for future Celery work. The current API does not connect to Redis, and Redis is not required for API startup, health checks, PostgreSQL access, authentication, or project operations.
 
 ## Current repository structure
 
@@ -135,4 +137,4 @@ The frontend currently uses a Vite development proxy to communicate with the loc
 
 ## Environment configuration
 
-The repository includes a root `.env.example` containing planned configuration names. These names are not necessarily consumed by the current application. Add real local values only in an ignored `.env` file or approved secret environment; never commit credentials.
+The repository includes a root `.env.example` for local configuration. PostgreSQL-backed operations use `DATABASE_URL`. `REDIS_URL` is optional and is reserved for the future Celery broker; the current API does not use or connect to it. When configured, use `redis://` for local Redis or `rediss://` for TLS-enabled Redis, and URL-encode any credentials. Add real local values only in an ignored `.env` file or approved secret environment; never commit credentials.

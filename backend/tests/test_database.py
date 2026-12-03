@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 from sqlalchemy.engine import URL
 
 from app.core.config import PROJECT_ROOT, Settings
@@ -51,6 +51,120 @@ def test_missing_database_url_is_optional(
     monkeypatch.delenv("LAUNCHSHIELD_DATABASE_URL", raising=False)
 
     assert Settings(_env_file=None).database_url is None
+
+
+@pytest.mark.parametrize(
+    "variable",
+    ["REDIS_URL", "LAUNCHSHIELD_REDIS_URL"],
+)
+def test_redis_url_reads_supported_environment_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str,
+) -> None:
+    redis_url = "rediss://worker:p%40ss%3Aword@redis.example.com:6380/0"
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("LAUNCHSHIELD_REDIS_URL", raising=False)
+    monkeypatch.setenv(variable, redis_url)
+
+    settings = Settings(_env_file=None)
+
+    assert settings.redis_url == SecretStr(redis_url)
+
+
+@pytest.mark.parametrize("redis_url", [None, "", " ", "\t\n"])
+def test_missing_or_blank_redis_url_is_optional(redis_url: str | None) -> None:
+    settings = Settings(_env_file=None, REDIS_URL=redis_url)
+
+    assert settings.redis_url is None
+
+
+@pytest.mark.parametrize(
+    "redis_url",
+    [
+        "redis://localhost",
+        "redis://localhost:6379/0",
+        "redis://127.0.0.1:6379/0",
+        "redis://redis:6379/0",
+        "redis://redis-cache.internal:6379/0",
+        "rediss://cache.example.com:6380/0",
+        "redis://worker:p%40ss%3Aword@cache.example.com:6379/0",
+        "rediss://user%40domain:p%2Fss@[2001:db8::1]:6380/0",
+        "redis://[::1]:6379/0",
+    ],
+)
+def test_valid_redis_urls_are_accepted(redis_url: str) -> None:
+    settings = Settings(_env_file=None, REDIS_URL=redis_url)
+
+    assert settings.redis_url == SecretStr(redis_url)
+
+
+def test_redis_setting_preserves_database_configuration() -> None:
+    database_url = "postgresql+psycopg://dbuser:dbpass@db.example.com:5432/launchshield"
+    redis_url = "rediss://cacheuser:cachepass@cache.example.com:6380/0"
+
+    settings = Settings(
+        _env_file=None,
+        DATABASE_URL=database_url,
+        REDIS_URL=redis_url,
+    )
+
+    assert settings.database_url == SecretStr(database_url)
+    assert settings.redis_url == SecretStr(redis_url)
+
+
+@pytest.mark.parametrize(
+    "redis_url",
+    [
+        "http://cache.example.com",
+        "redis://",
+        "redis:///0",
+        "redis://cache.example.com:0",
+        "redis://cache.example.com:",
+        "redis://cache.example.com:65536",
+        "redis://cache.example.com:not-a-port",
+        "redis://[not-ipv6]/0",
+        "redis://%zz:6379/0",
+        "redis://cache%:6379/0",
+        "redis://cache%2:6379/0",
+        "redis://cache%2G.internal:6379/0",
+        "redis://cache%20node:6379/0",
+        "redis://cache%2Eexample.com:6379/0",
+        "redis://worker:pa%2Gss@cache.example.com",
+        "redis://worker:p a s s@cache.example.com",
+        "redis://worker:pa@ss@cache.example.com",
+        "redis://cache.example.com/#fragment",
+    ],
+)
+def test_invalid_redis_urls_raise_redacted_validation_errors(
+    redis_url: str,
+) -> None:
+    with pytest.raises(ValidationError) as error:
+        Settings(_env_file=None, REDIS_URL=redis_url)
+
+    assert redis_url not in str(error.value)
+    assert redis_url not in repr(error.value.errors())
+    assert "cache.example.com" not in str(error.value)
+    assert "pa%2Gss" not in str(error.value)
+
+
+def test_redis_url_is_secret_in_settings_representations() -> None:
+    redis_url = "rediss://worker:never-show-this@cache.example.com:6380/0"
+    settings = Settings(_env_file=None, REDIS_URL=redis_url)
+
+    assert redis_url not in repr(settings)
+    assert "never-show-this" not in repr(settings.redis_url)
+    assert str(settings.redis_url) == "**********"
+
+
+def test_redis_configuration_is_optional_for_health_check() -> None:
+    settings = Settings(_env_file=None)
+    assert settings.redis_url is None
+
+    with TestClient(app) as client:
+        response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "healthy"}
 
 
 def test_env_file_path_is_anchored_at_project_root() -> None:
