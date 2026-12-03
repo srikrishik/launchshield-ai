@@ -24,12 +24,13 @@ def authorization_session_factory():
     )
 
     @event.listens_for(engine, "connect")
-    def register_octet_length(dbapi_connection, _connection_record) -> None:
+    def configure_sqlite(dbapi_connection, _connection_record) -> None:
         dbapi_connection.create_function(
             "octet_length",
             1,
             lambda value: len(value) if value is not None else None,
         )
+        dbapi_connection.execute("PRAGMA foreign_keys=ON")
 
     Base.metadata.create_all(engine)
     factory = sessionmaker(
@@ -95,6 +96,7 @@ def _create_verified_challenge(
 def _create_authorization(
     session: Session,
     *,
+    project_id,
     target_id,
     user_id,
     challenge_id,
@@ -102,10 +104,12 @@ def _create_authorization(
     status: str,
 ) -> TargetAuthorization:
     return TargetAuthorization(
+        project_id=project_id,
         target_id=target_id,
         user_id=user_id,
         verified_challenge_id=challenge_id,
         status=status,
+        declaration_accepted=status == "active",
         hostname="example.com",
         declaration_version=1,
         accepted_at=now,
@@ -120,7 +124,7 @@ def test_active_authorization_index_allows_only_one_active_per_target(
 ) -> None:
     now = datetime.now(UTC)
     with authorization_session_factory() as session:
-        user, _, target = _create_authorization_context(session)
+        user, project, target = _create_authorization_context(session)
         first_challenge = _create_verified_challenge(
             session,
             target.id,
@@ -133,6 +137,7 @@ def test_active_authorization_index_allows_only_one_active_per_target(
         )
         first = _create_authorization(
             session,
+            project_id=project.id,
             target_id=target.id,
             user_id=user.id,
             challenge_id=first_challenge.id,
@@ -144,6 +149,7 @@ def test_active_authorization_index_allows_only_one_active_per_target(
 
         duplicate = _create_authorization(
             session,
+            project_id=project.id,
             target_id=target.id,
             user_id=user.id,
             challenge_id=second_challenge.id,
@@ -161,13 +167,14 @@ def test_historical_authorizations_allow_new_active_after_expire_or_revoke(
 ) -> None:
     now = datetime.now(UTC)
     with authorization_session_factory() as session:
-        user, _, target = _create_authorization_context(session)
+        user, project, target = _create_authorization_context(session)
         challenges = [
             _create_verified_challenge(session, target.id, now=now)
             for _ in range(6)
         ]
         previous_active = _create_authorization(
             session,
+            project_id=project.id,
             target_id=target.id,
             user_id=user.id,
             challenge_id=challenges[0].id,
@@ -182,6 +189,7 @@ def test_historical_authorizations_allow_new_active_after_expire_or_revoke(
 
         historical_expired = _create_authorization(
             session,
+            project_id=project.id,
             target_id=target.id,
             user_id=user.id,
             challenge_id=challenges[1].id,
@@ -190,6 +198,7 @@ def test_historical_authorizations_allow_new_active_after_expire_or_revoke(
         )
         historical_revoked = _create_authorization(
             session,
+            project_id=project.id,
             target_id=target.id,
             user_id=user.id,
             challenge_id=challenges[2].id,
@@ -201,6 +210,7 @@ def test_historical_authorizations_allow_new_active_after_expire_or_revoke(
 
         replacement_active = _create_authorization(
             session,
+            project_id=project.id,
             target_id=target.id,
             user_id=user.id,
             challenge_id=challenges[3].id,
@@ -216,6 +226,7 @@ def test_historical_authorizations_allow_new_active_after_expire_or_revoke(
 
         next_active = _create_authorization(
             session,
+            project_id=project.id,
             target_id=target.id,
             user_id=user.id,
             challenge_id=challenges[4].id,
@@ -233,3 +244,63 @@ def test_historical_authorizations_allow_new_active_after_expire_or_revoke(
         assert sum(item.status == "active" for item in authorizations) == 1
         assert sum(item.status == "expired" for item in authorizations) >= 2
         assert sum(item.status == "revoked" for item in authorizations) >= 2
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"status": "active", "declaration_accepted": False},
+        {"status": "unknown"},
+        {"expires_at": datetime.now(UTC) - timedelta(days=1)},
+    ],
+)
+def test_authorization_constraints_reject_invalid_consent_and_expiry(
+    authorization_session_factory,
+    changes: dict[str, object],
+) -> None:
+    now = datetime.now(UTC)
+    with authorization_session_factory() as session:
+        user, project, target = _create_authorization_context(session)
+        challenge = _create_verified_challenge(session, target.id, now=now)
+        authorization = _create_authorization(
+            session,
+            project_id=project.id,
+            target_id=target.id,
+            user_id=user.id,
+            challenge_id=challenge.id,
+            now=now,
+            status="expired",
+        )
+        for field, value in changes.items():
+            setattr(authorization, field, value)
+        session.add(authorization)
+        with pytest.raises(IntegrityError):
+            session.commit()
+
+
+def test_authorization_rejects_mismatched_project_and_target(
+    authorization_session_factory,
+) -> None:
+    now = datetime.now(UTC)
+    with authorization_session_factory() as session:
+        user, project, target = _create_authorization_context(session)
+        other_project = Project(
+            owner_id=user.id,
+            name="Other project",
+            target_url="https://other.example.com",
+        )
+        session.add(other_project)
+        session.flush()
+        challenge = _create_verified_challenge(session, target.id, now=now)
+        authorization = _create_authorization(
+            session,
+            project_id=other_project.id,
+            target_id=target.id,
+            user_id=user.id,
+            challenge_id=challenge.id,
+            now=now,
+            status="expired",
+        )
+        session.add(authorization)
+        with pytest.raises(IntegrityError):
+            session.commit()

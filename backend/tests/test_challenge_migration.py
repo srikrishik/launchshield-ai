@@ -11,7 +11,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.engine import URL, make_url
-from sqlalchemy.exc import ArgumentError, IntegrityError
+from sqlalchemy.exc import ArgumentError, DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -409,6 +409,13 @@ def _apply_parent_revision(engine) -> None:
         _run_migration(connection, migration_02, "upgrade")
 
 
+def _apply_authorization_parent_revision(engine) -> None:
+    _apply_parent_revision(engine)
+    migration_03 = _load_revision("20261129_03")
+    with engine.begin() as connection:
+        _run_migration(connection, migration_03, "upgrade")
+
+
 def _insert_postgres_target(connection, target_id: UUID) -> None:
     user_id = uuid4()
     project_id = uuid4()
@@ -443,6 +450,20 @@ def _insert_postgres_target(connection, target_id: UUID) -> None:
         ),
         {"id": target_id, "project_id": project_id},
     )
+
+
+def _insert_postgres_user(connection) -> UUID:
+    user_id = uuid4()
+    connection.execute(
+        text(
+            """
+            INSERT INTO users (id, email, password_hash, is_active)
+            VALUES (:id, :email, 'test-password-hash', TRUE)
+            """
+        ),
+        {"id": user_id, "email": f"{user_id.hex}@example.com"},
+    )
+    return user_id
 
 
 def _insert_postgres_challenge(
@@ -480,6 +501,54 @@ def _insert_postgres_challenge(
     return challenge_id
 
 
+def _insert_legacy_authorization(
+    connection,
+    *,
+    target_id: UUID,
+    challenge_id: UUID,
+    status: str,
+    user_id: UUID | None = None,
+    expires_in_days: int = 120,
+) -> UUID:
+    authorization_id = uuid4()
+    if user_id is None:
+        user_id = connection.execute(
+            text(
+                """
+                SELECT project.owner_id
+                FROM project_targets AS target
+                JOIN projects AS project ON project.id = target.project_id
+                WHERE target.id = :target_id
+                """
+            ),
+            {"target_id": target_id},
+        ).scalar_one()
+    now = datetime.now(UTC)
+    connection.execute(
+        text(
+            """
+            INSERT INTO target_authorizations
+                (id, target_id, user_id, verified_challenge_id, status,
+                 hostname, declaration_version, accepted_at, expires_at, revoked_at)
+            VALUES
+                (:id, :target_id, :user_id, :challenge_id, :status,
+                 'example.com', 1, :accepted_at, :expires_at, :revoked_at)
+            """
+        ),
+        {
+            "id": authorization_id,
+            "target_id": target_id,
+            "user_id": user_id,
+            "challenge_id": challenge_id,
+            "status": status,
+            "accepted_at": now,
+            "expires_at": now + timedelta(days=expires_in_days),
+            "revoked_at": now if status == "revoked" else None,
+        },
+    )
+    return authorization_id
+
+
 def _index_exists(connection) -> bool:
     return connection.execute(
         text(
@@ -495,6 +564,558 @@ def _index_exists(connection) -> bool:
         ),
         {"index_name": PENDING_INDEX_NAME},
     ).scalar_one()
+
+
+@pytest.mark.skipif(
+    not RUN_POSTGRES,
+    reason="Set RUN_CHALLENGE_MIGRATION_INTEGRATION_TEST=1 to enable isolated PostgreSQL migration tests.",
+)
+@pytest.mark.parametrize(
+    ("failure_case", "expected_diagnostic"),
+    [
+        ("legacy_active", "legacy active authorizations without consent=1"),
+        ("inconsistent_owner", "inconsistent project/target/user rows=1"),
+        ("unverified_challenge", "authorizations with unverified challenges=1"),
+    ],
+)
+def test_postgresql_scan_migration_preflight_aborts_without_schema_changes(
+    isolated_postgres_migration_engine,
+    failure_case: str,
+    expected_diagnostic: str,
+) -> None:
+    engine = isolated_postgres_migration_engine
+    _apply_parent_revision(engine)
+    target_id = uuid4()
+    migration_03 = _load_revision("20261129_03")
+    migration = _load_revision("20261203_01")
+
+    with engine.begin() as connection:
+        _insert_postgres_target(connection, target_id)
+        challenge_status = "pending" if failure_case == "unverified_challenge" else "verified"
+        challenge_id = _insert_postgres_challenge(
+            connection,
+            target_id=target_id,
+            method="dns_txt",
+            status=challenge_status,
+        )
+        user_id = None
+        if failure_case == "inconsistent_owner":
+            user_id = _insert_postgres_user(connection)
+        _insert_legacy_authorization(
+            connection,
+            target_id=target_id,
+            challenge_id=challenge_id,
+            status="active" if failure_case == "legacy_active" else "expired",
+            user_id=user_id,
+        )
+        _run_migration(connection, migration_03, "upgrade")
+
+    with pytest.raises(RuntimeError, match=expected_diagnostic):
+        with engine.begin() as connection:
+            _run_migration(connection, migration, "upgrade")
+
+    with engine.connect() as connection:
+        assert connection.execute(
+            text(
+                "SELECT COUNT(*) FROM information_schema.columns "
+                "WHERE table_schema = current_schema() "
+                "AND table_name = 'target_authorizations' "
+                "AND column_name = 'project_id'"
+            )
+        ).scalar_one() == 0
+        assert connection.execute(
+            text("SELECT COUNT(*) FROM target_authorizations")
+        ).scalar_one() == 1
+
+
+@pytest.mark.skipif(
+    not RUN_POSTGRES,
+    reason="Set RUN_CHALLENGE_MIGRATION_INTEGRATION_TEST=1 to enable isolated PostgreSQL migration tests.",
+)
+def test_postgresql_scan_migration_backfill_triggers_outbox_and_downgrade_guard(
+    isolated_postgres_migration_engine,
+) -> None:
+    engine = isolated_postgres_migration_engine
+    _apply_parent_revision(engine)
+    migration_03 = _load_revision("20261129_03")
+    migration = _load_revision("20261203_01")
+    target_id = uuid4()
+
+    with engine.begin() as connection:
+        _insert_postgres_target(connection, target_id)
+        verified_challenge_id = _insert_postgres_challenge(
+            connection,
+            target_id=target_id,
+            method="dns_txt",
+            status="verified",
+        )
+        pending_challenge_id = _insert_postgres_challenge(
+            connection,
+            target_id=target_id,
+            method="http",
+            status="pending",
+        )
+        authorization_id = _insert_legacy_authorization(
+            connection,
+            target_id=target_id,
+            challenge_id=verified_challenge_id,
+            status="expired",
+            expires_in_days=120,
+        )
+        _run_migration(connection, migration_03, "upgrade")
+        _run_migration(connection, migration, "upgrade")
+
+        backfilled = connection.execute(
+            text(
+                """
+                SELECT project_id, declaration_accepted, accepted_at, expires_at
+                FROM target_authorizations
+                WHERE id = :authorization_id
+                """
+            ),
+            {"authorization_id": authorization_id},
+        ).one()
+        assert backfilled.project_id is not None
+        assert backfilled.declaration_accepted is False
+        assert (backfilled.expires_at - backfilled.accepted_at).days >= 120
+
+        with pytest.raises(DBAPIError):
+            with connection.begin_nested():
+                connection.execute(
+                    text(
+                        "UPDATE verification_challenges SET status = 'failed', "
+                        "verified_at = NULL WHERE id = :challenge_id"
+                    ),
+                    {"challenge_id": verified_challenge_id},
+                )
+
+        with pytest.raises(DBAPIError):
+            with connection.begin_nested():
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO target_authorizations
+                            (id, project_id, target_id, user_id,
+                             verified_challenge_id, status, declaration_accepted,
+                             hostname, declaration_version, accepted_at, expires_at)
+                        SELECT :id, target.project_id, target.id, project.owner_id,
+                               :challenge_id, 'expired', FALSE, 'example.com', 1,
+                               :accepted_at, :expires_at
+                        FROM project_targets AS target
+                        JOIN projects AS project ON project.id = target.project_id
+                        WHERE target.id = :target_id
+                        """
+                    ),
+                    {
+                        "id": uuid4(),
+                        "target_id": target_id,
+                        "challenge_id": pending_challenge_id,
+                        "accepted_at": datetime.now(UTC),
+                        "expires_at": datetime.now(UTC) + timedelta(days=1),
+                    },
+                )
+
+        active_challenge_id = _insert_postgres_challenge(
+            connection,
+            target_id=target_id,
+            method="dns_txt",
+            status="verified",
+        )
+        active_authorization_id = uuid4()
+        active_accepted_at = datetime.now(UTC)
+        connection.execute(
+            text(
+                """
+                INSERT INTO target_authorizations
+                    (id, project_id, target_id, user_id, verified_challenge_id,
+                     status, declaration_accepted, hostname, declaration_version,
+                     accepted_at, expires_at)
+                SELECT :id, target.project_id, target.id, project.owner_id,
+                       :challenge_id, 'active', TRUE, 'example.com', 1,
+                       :accepted_at, :expires_at
+                FROM project_targets AS target
+                JOIN projects AS project ON project.id = target.project_id
+                WHERE target.id = :target_id
+                """
+            ),
+            {
+                "id": active_authorization_id,
+                "target_id": target_id,
+                "challenge_id": active_challenge_id,
+                "accepted_at": active_accepted_at,
+                "expires_at": active_accepted_at + timedelta(days=30),
+            },
+        )
+
+        over_duration_challenge_id = _insert_postgres_challenge(
+            connection,
+            target_id=target_id,
+            method="http",
+            status="verified",
+        )
+        with pytest.raises(DBAPIError):
+            with connection.begin_nested():
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO target_authorizations
+                            (id, project_id, target_id, user_id,
+                             verified_challenge_id, status, declaration_accepted,
+                             hostname, declaration_version, accepted_at, expires_at)
+                        SELECT :id, target.project_id, target.id, project.owner_id,
+                               :challenge_id, 'expired', TRUE, 'example.com', 1,
+                               :accepted_at, :expires_at
+                        FROM project_targets AS target
+                        JOIN projects AS project ON project.id = target.project_id
+                        WHERE target.id = :target_id
+                        """
+                    ),
+                    {
+                        "id": uuid4(),
+                        "target_id": target_id,
+                        "challenge_id": over_duration_challenge_id,
+                        "accepted_at": active_accepted_at,
+                        "expires_at": active_accepted_at + timedelta(days=31),
+                    },
+                )
+
+        with pytest.raises(DBAPIError):
+            with connection.begin_nested():
+                connection.execute(
+                    text(
+                        "UPDATE target_authorizations "
+                        "SET declaration_accepted = TRUE "
+                        "WHERE id = :authorization_id"
+                    ),
+                    {"authorization_id": authorization_id},
+                )
+
+        scan_id = uuid4()
+        connection.execute(
+            text(
+                """
+                INSERT INTO scans
+                    (id, project_id, target_id, authorization_id, requested_by_user_id)
+                SELECT :scan_id, target.project_id, target.id, ta.id,
+                       ta.user_id
+                FROM project_targets AS target
+                JOIN target_authorizations AS ta
+                  ON ta.project_id = target.project_id
+                WHERE target.id = :target_id
+                  AND ta.id = :authorization_id
+                """
+            ),
+            {
+                "scan_id": scan_id,
+                "target_id": target_id,
+                "authorization_id": active_authorization_id,
+            },
+        )
+        event_id = uuid4()
+        connection.execute(
+            text(
+                """
+                INSERT INTO outbox_events
+                    (id, scan_id, execution_generation)
+                VALUES (:id, :scan_id, 1)
+                """
+            ),
+            {"id": event_id, "scan_id": scan_id},
+        )
+        with pytest.raises(IntegrityError):
+            with connection.begin_nested():
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO outbox_events
+                            (id, scan_id, execution_generation)
+                        VALUES (:id, :scan_id, 1)
+                        """
+                    ),
+                    {"id": uuid4(), "scan_id": scan_id},
+                )
+
+    with engine.begin() as connection:
+        with pytest.raises(RuntimeError) as error:
+            _run_migration(connection, migration, "downgrade")
+        message = str(error.value)
+        assert "scans=1" in message
+        assert "outbox_events=1" in message
+        assert "accepted_consent_authorizations=1" in message
+        assert connection.execute(text("SELECT COUNT(*) FROM scans")).scalar_one() == 1
+        assert connection.execute(
+            text("SELECT COUNT(*) FROM outbox_events")
+        ).scalar_one() == 1
+
+
+@pytest.mark.skipif(
+    not RUN_CHALLENGE_CONCURRENCY,
+    reason=(
+        "Set RUN_CHALLENGE_CONCURRENCY_INTEGRATION_TEST=1 to enable "
+        "isolated PostgreSQL downgrade concurrency tests."
+    ),
+)
+def test_postgresql_downgrade_guard_blocks_concurrent_scan_insert(
+    isolated_postgres_migration_engine,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from time import monotonic, sleep
+
+    engine = isolated_postgres_migration_engine
+    _apply_authorization_parent_revision(engine)
+    migration = _load_revision("20261203_01")
+    with engine.begin() as connection:
+        _run_migration(connection, migration, "upgrade")
+    migration_ready = Event()
+    migration_pid: list[int] = []
+    writer_ready = Event()
+    writer_pid: list[int] = []
+
+    def run_downgrade() -> None:
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            migration_pid.append(
+                connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
+            )
+            migration_ready.set()
+            try:
+                _run_migration(connection, migration, "downgrade")
+                transaction.commit()
+            except Exception:
+                transaction.rollback()
+                raise
+
+    def insert_scan() -> bool:
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            writer_pid.append(
+                connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
+            )
+            writer_ready.set()
+            try:
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO scans
+                            (id, project_id, target_id, authorization_id,
+                             requested_by_user_id)
+                        VALUES (:id, :project_id, :target_id, :authorization_id,
+                                :user_id)
+                        """
+                    ),
+                    {
+                        "id": uuid4(),
+                        "project_id": uuid4(),
+                        "target_id": uuid4(),
+                        "authorization_id": uuid4(),
+                        "user_id": uuid4(),
+                    },
+                )
+                transaction.commit()
+                return True
+            except DBAPIError:
+                transaction.rollback()
+                return False
+
+    def wait_until_blocked(connection, waiting_pid: int, blocker_pid: int) -> None:
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            blocked = connection.execute(
+                text(
+                    "SELECT :blocker_pid = ANY(pg_blocking_pids(:waiting_pid))"
+                ),
+                {"waiting_pid": waiting_pid, "blocker_pid": blocker_pid},
+            ).scalar_one()
+            if blocked:
+                return
+            sleep(0.05)
+        pytest.fail(
+            f"PostgreSQL backend {waiting_pid} was not blocked by {blocker_pid}."
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        with engine.connect() as blocker:
+            blocker_transaction = blocker.begin()
+            blocker_pid = blocker.execute(
+                text("SELECT pg_backend_pid()")
+            ).scalar_one()
+            blocker.execute(
+                text("LOCK TABLE target_authorizations IN ACCESS EXCLUSIVE MODE")
+            )
+
+            downgrade_future = executor.submit(run_downgrade)
+            assert migration_ready.wait(timeout=10)
+            wait_until_blocked(blocker, migration_pid[0], blocker_pid)
+
+            writer_future = executor.submit(insert_scan)
+            assert writer_ready.wait(timeout=10)
+            wait_until_blocked(blocker, writer_pid[0], migration_pid[0])
+
+            blocker_transaction.commit()
+
+        downgrade_future.result(timeout=30)
+        assert writer_future.result(timeout=30) is False
+
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT to_regclass('scans') IS NULL")
+        ).scalar_one()
+
+
+@pytest.mark.skipif(
+    not RUN_CHALLENGE_CONCURRENCY,
+    reason=(
+        "Set RUN_CHALLENGE_CONCURRENCY_INTEGRATION_TEST=1 to enable "
+        "isolated PostgreSQL trigger concurrency tests."
+    ),
+)
+def test_postgresql_authorization_trigger_serializes_both_lock_orders(
+    isolated_postgres_migration_engine,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from time import monotonic, sleep
+
+    engine = isolated_postgres_migration_engine
+    _apply_authorization_parent_revision(engine)
+    migration = _load_revision("20261203_01")
+    target_ids = [uuid4(), uuid4()]
+    challenge_ids = [uuid4(), uuid4()]
+
+    with engine.begin() as connection:
+        for target_id, challenge_id in zip(target_ids, challenge_ids):
+            _insert_postgres_target(connection, target_id)
+            _insert_postgres_challenge(
+                connection,
+                target_id=target_id,
+                method="dns_txt",
+                status="verified",
+                challenge_id=challenge_id,
+            )
+        _run_migration(connection, migration, "upgrade")
+
+    def insert_authorization(connection, target_id: UUID, challenge_id: UUID) -> None:
+        now = datetime.now(UTC)
+        connection.execute(
+            text(
+                """
+                INSERT INTO target_authorizations
+                    (id, project_id, target_id, user_id,
+                     verified_challenge_id, status, declaration_accepted,
+                     hostname, declaration_version, accepted_at, expires_at)
+                SELECT :id, target.project_id, target.id, project.owner_id,
+                       :challenge_id, 'expired', FALSE, 'example.com', 1,
+                       :accepted_at, :expires_at
+                FROM project_targets AS target
+                JOIN projects AS project ON project.id = target.project_id
+                WHERE target.id = :target_id
+                """
+            ),
+            {
+                "id": uuid4(),
+                "target_id": target_id,
+                "challenge_id": challenge_id,
+                "accepted_at": now,
+                "expires_at": now + timedelta(days=1),
+            },
+        )
+
+    # Authorization holds the challenge lock first; a concurrent downgrade
+    # must wait and then observe the committed authorization.
+    backend_pid_ready = Event()
+    worker_backend_pid: list[int] = []
+
+    def downgrade_after_authorization() -> bool:
+        try:
+            with engine.connect() as connection:
+                transaction = connection.begin()
+                worker_backend_pid.append(
+                    connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
+                )
+                backend_pid_ready.set()
+                connection.execute(
+                    text(
+                        "UPDATE verification_challenges SET status = 'failed', "
+                        "verified_at = NULL WHERE id = :challenge_id"
+                    ),
+                    {"challenge_id": challenge_ids[0]},
+                )
+                transaction.commit()
+        except DBAPIError:
+            return False
+        return True
+
+    def wait_until_worker_is_blocked(connection) -> None:
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            blocked = connection.execute(
+                text("SELECT cardinality(pg_blocking_pids(:backend_pid)) > 0"),
+                {"backend_pid": worker_backend_pid[0]},
+            ).scalar_one()
+            if blocked:
+                return
+            sleep(0.05)
+        pytest.fail("Concurrent PostgreSQL operation did not block on the challenge row.")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            connection.execute(
+                text(
+                    "SELECT id FROM verification_challenges "
+                    "WHERE id = :challenge_id FOR UPDATE"
+                ),
+                {"challenge_id": challenge_ids[0]},
+            )
+            future = executor.submit(downgrade_after_authorization)
+            assert backend_pid_ready.wait(timeout=5)
+            insert_authorization(connection, target_ids[0], challenge_ids[0])
+            wait_until_worker_is_blocked(connection)
+            transaction.commit()
+        assert future.result(timeout=15) is False
+
+    # A downgrade holding the challenge lock first must make the subsequent
+    # authorization insert fail after it resumes.
+    backend_pid_ready = Event()
+    worker_backend_pid.clear()
+
+    def authorize_after_downgrade() -> bool:
+        try:
+            with engine.connect() as connection:
+                transaction = connection.begin()
+                worker_backend_pid.append(
+                    connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
+                )
+                backend_pid_ready.set()
+                insert_authorization(connection, target_ids[1], challenge_ids[1])
+                transaction.commit()
+        except DBAPIError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            connection.execute(
+                text(
+                    "SELECT id FROM verification_challenges "
+                    "WHERE id = :challenge_id FOR UPDATE"
+                ),
+                {"challenge_id": challenge_ids[1]},
+            )
+            connection.execute(
+                text(
+                    "UPDATE verification_challenges SET status = 'failed', "
+                    "verified_at = NULL WHERE id = :challenge_id"
+                ),
+                {"challenge_id": challenge_ids[1]},
+            )
+            future = executor.submit(authorize_after_downgrade)
+            assert backend_pid_ready.wait(timeout=5)
+            wait_until_worker_is_blocked(connection)
+            transaction.commit()
+        assert future.result(timeout=15) is False
 
 
 @pytest.mark.skipif(

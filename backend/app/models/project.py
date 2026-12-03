@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, Text, func
+from sqlalchemy import DateTime, ForeignKey, Index, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
@@ -10,6 +10,7 @@ from app.db.base import Base
 
 if TYPE_CHECKING:
     from app.models.project_target import ProjectTarget
+    from app.models.scan import Scan
     from app.models.user import User
 
 
@@ -17,6 +18,7 @@ class Project(Base):
     __tablename__ = "projects"
     __table_args__ = (
         Index("ix_projects_owner_id", "owner_id"),
+        UniqueConstraint("id", "owner_id", name="uq_projects_id_owner_id"),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -48,4 +50,9 @@ class Project(Base):
     owner: Mapped["User"] = relationship(back_populates="projects")
     targets: Mapped[list["ProjectTarget"]] = relationship(
         back_populates="project",
+    )
+    scans: Mapped[list["Scan"]] = relationship(
+        back_populates="project",
+        foreign_keys="Scan.project_id,Scan.requested_by_user_id",
+        overlaps="authorization,requested_by,scans,target",
     )

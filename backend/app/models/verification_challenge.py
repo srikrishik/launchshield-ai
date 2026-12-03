@@ -113,5 +113,5 @@ class VerificationChallenge(Base):
     authorizations: Mapped[list["TargetAuthorization"]] = relationship(
         back_populates="verified_challenge",
         foreign_keys="TargetAuthorization.target_id,TargetAuthorization.verified_challenge_id",
-        overlaps="authorizations,target",
+        overlaps="authorizations,target,target_authorizations",
     )

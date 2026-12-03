@@ -2,7 +2,15 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, UniqueConstraint, func
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    String,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
@@ -10,6 +18,7 @@ from app.db.base import Base
 
 if TYPE_CHECKING:
     from app.models.project import Project
+    from app.models.scan import Scan
     from app.models.target_authorization import TargetAuthorization
     from app.models.verification_challenge import VerificationChallenge
 
@@ -18,6 +27,7 @@ class ProjectTarget(Base):
     __tablename__ = "project_targets"
     __table_args__ = (
         UniqueConstraint("project_id", "hostname", name="uq_project_targets_project_id_hostname"),
+        UniqueConstraint("project_id", "id", name="uq_project_targets_project_id_id"),
         CheckConstraint("hostname <> ''", name="ck_project_targets_hostname_not_empty"),
         CheckConstraint("hostname = lower(hostname)", name="ck_project_targets_hostname_lowercase"),
         CheckConstraint("length(hostname) <= 253", name="ck_project_targets_hostname_length"),
@@ -55,5 +65,11 @@ class ProjectTarget(Base):
     )
     authorizations: Mapped[list["TargetAuthorization"]] = relationship(
         back_populates="target",
-        foreign_keys="TargetAuthorization.target_id",
+        foreign_keys="TargetAuthorization.project_id,TargetAuthorization.target_id",
+        overlaps="verified_challenge",
+    )
+    scans: Mapped[list["Scan"]] = relationship(
+        back_populates="target",
+        foreign_keys="Scan.project_id,Scan.target_id",
+        overlaps="authorization,project,scans",
     )

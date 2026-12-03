@@ -10,6 +10,7 @@ from app.db.base import Base
 
 if TYPE_CHECKING:
     from app.models.project import Project
+    from app.models.scan import Scan
     from app.models.target_authorization import TargetAuthorization
 
 
@@ -48,4 +49,10 @@ class User(Base):
     )
     target_authorizations: Mapped[list["TargetAuthorization"]] = relationship(
         back_populates="user",
+        overlaps="project",
+    )
+    requested_scans: Mapped[list["Scan"]] = relationship(
+        back_populates="requested_by",
+        foreign_keys="Scan.requested_by_user_id",
+        overlaps="project,scans",
     )
