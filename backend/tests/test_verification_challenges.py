@@ -1,10 +1,12 @@
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from ipaddress import IPv4Address
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
+import dns.resolver
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, delete, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -17,6 +19,7 @@ from app.db.session import get_db_session
 from app.main import app
 from app.models.project import Project
 from app.models.project_target import ProjectTarget
+from app.models.target_authorization import TargetAuthorization
 from app.models.user import User
 from app.models.verification_challenge import VerificationChallenge
 from app.targets import challenge_service
@@ -25,6 +28,13 @@ from app.targets.challenge_service import (
     create_challenge,
 )
 from app.targets.challenge_tokens import verify_challenge_digest
+from app.targets.network_safety import ValidatedAddressSnapshot
+from app.targets.pinned_http import PinnedHttpsTimeoutError
+from app.targets.verification_contracts import (
+    PinnedHttpResponse,
+    TemporaryInfrastructureFailure,
+    UnsafeDestination,
+)
 
 
 @dataclass
@@ -136,6 +146,10 @@ def _challenge_url(context: ChallengeTestContext) -> str:
 
 def _cancel_url(context: ChallengeTestContext, challenge_id: str) -> str:
     return f"{_challenge_url(context)}/{challenge_id}/cancel"
+
+
+def _verify_url(context: ChallengeTestContext, challenge_id: str) -> str:
+    return f"{_challenge_url(context)}/{challenge_id}/verify"
 
 
 def test_create_dns_challenge_returns_exact_instructions_and_digest(
@@ -817,3 +831,502 @@ def test_database_failure_returns_generic_error(
     assert response.json()["detail"] == "Database operation failed."
     assert "secret" not in response.text.lower()
     assert "sql" not in response.text.lower()
+
+
+def test_dns_verification_succeeds_and_does_not_create_authorization(
+    challenge_context: ChallengeTestContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = challenge_context.client.post(
+        _challenge_url(challenge_context),
+        json={"method": "dns_txt"},
+    )
+    challenge_id = created.json()["id"]
+    token = created.json()["instructions"]["txt_value"].removeprefix(
+        "launchshield="
+    )
+
+    class FakeTxtResolver:
+        def lookup_txt(self, qname: str) -> tuple[bytes, ...]:
+            assert qname == "_launchshield-verify.example.com"
+            return (f"launchshield={token}".encode("ascii"),)
+
+    monkeypatch.setattr(
+        challenge_service,
+        "DnsTxtResolver",
+        FakeTxtResolver,
+    )
+
+    response = challenge_context.client.post(
+        _verify_url(challenge_context, challenge_id)
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "verified"
+    assert response.json()["attempt_count"] == 0
+    assert response.json()["verified_at"] is not None
+    assert token not in response.text
+    assert "token_hash" not in response.text
+    with challenge_context.session_factory() as session:
+        stored = session.get(VerificationChallenge, UUID(challenge_id))
+        assert stored is not None
+        assert stored.status == "verified"
+        assert session.scalars(select(TargetAuthorization)).all() == []
+
+
+def test_network_verification_runs_after_initial_database_transaction_ends(
+    challenge_context: ChallengeTestContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = challenge_context.client.post(
+        _challenge_url(challenge_context),
+        json={"method": "dns_txt"},
+    )
+    challenge_id = created.json()["id"]
+    token = created.json()["instructions"]["txt_value"].removeprefix(
+        "launchshield="
+    )
+    captured: dict[str, Session] = {}
+
+    def tracked_database_session() -> Iterator[Session]:
+        session = challenge_context.session_factory()
+        captured["session"] = session
+        try:
+            yield session
+        finally:
+            session.close()
+
+    class FakeTxtResolver:
+        def lookup_txt(self, qname: str) -> tuple[bytes, ...]:
+            assert captured["session"].in_transaction() is False
+            return (f"launchshield={token}".encode("ascii"),)
+
+    app.dependency_overrides[get_db_session] = tracked_database_session
+    monkeypatch.setattr(
+        challenge_service,
+        "DnsTxtResolver",
+        FakeTxtResolver,
+    )
+
+    response = challenge_context.client.post(
+        _verify_url(challenge_context, challenge_id)
+    )
+
+    assert response.status_code == 200
+
+
+def test_http_verification_succeeds_using_safe_resolved_snapshot(
+    challenge_context: ChallengeTestContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = challenge_context.client.post(
+        _challenge_url(challenge_context),
+        json={"method": "http"},
+    )
+    challenge_id = created.json()["id"]
+    token = created.json()["instructions"]["token"]
+    snapshot = ValidatedAddressSnapshot(
+        ipv4_addresses=(IPv4Address("1.1.1.1"),),
+        ipv6_addresses=(),
+    )
+    captured: dict[str, object] = {}
+
+    class FakeAddressResolver:
+        def resolve_a(self, hostname: str) -> tuple[IPv4Address, ...]:
+            assert hostname == "example.com"
+            return snapshot.ipv4_addresses
+
+        def resolve_aaaa(self, hostname: str) -> tuple:
+            assert hostname == "example.com"
+            return ()
+
+    class FakeHttpsClient:
+        def fetch_verification_file(self, *, canonical_hostname, snapshot):
+            captured["hostname"] = canonical_hostname
+            captured["snapshot"] = snapshot
+            return PinnedHttpResponse(status_code=200, body=token.encode("ascii"))
+
+    monkeypatch.setattr(
+        challenge_service,
+        "DnsAddressResolver",
+        FakeAddressResolver,
+    )
+    monkeypatch.setattr(
+        challenge_service,
+        "PinnedHttpsClient",
+        FakeHttpsClient,
+    )
+
+    response = challenge_context.client.post(
+        _verify_url(challenge_context, challenge_id)
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "verified"
+    assert captured == {
+        "hostname": "example.com",
+        "snapshot": snapshot,
+    }
+
+
+@pytest.mark.parametrize(
+    ("method", "http_status"),
+    [("dns_txt", None), ("http", 404), ("http", 302)],
+)
+def test_invalid_proof_consumes_attempts_and_fails_at_five(
+    challenge_context: ChallengeTestContext,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    http_status: int | None,
+) -> None:
+    created = challenge_context.client.post(
+        _challenge_url(challenge_context),
+        json={"method": method},
+    )
+    challenge_id = created.json()["id"]
+
+    if method == "dns_txt":
+        class FakeTxtResolver:
+            def lookup_txt(self, qname: str) -> tuple[bytes, ...]:
+                return ()
+
+        monkeypatch.setattr(
+            challenge_service,
+            "DnsTxtResolver",
+            FakeTxtResolver,
+        )
+    else:
+        assert http_status is not None
+
+        class FakeAddressResolver:
+            def resolve_a(self, hostname: str) -> tuple[IPv4Address, ...]:
+                return (IPv4Address("1.1.1.1"),)
+
+            def resolve_aaaa(self, hostname: str) -> tuple:
+                return ()
+
+        class NotFoundHttpsClient:
+            def fetch_verification_file(self, *, canonical_hostname, snapshot):
+                return PinnedHttpResponse(status_code=http_status, body=b"")
+
+        monkeypatch.setattr(
+            challenge_service,
+            "DnsAddressResolver",
+            FakeAddressResolver,
+        )
+        monkeypatch.setattr(
+            challenge_service,
+            "PinnedHttpsClient",
+            NotFoundHttpsClient,
+        )
+
+    for attempt in range(1, 6):
+        response = challenge_context.client.post(
+            _verify_url(challenge_context, challenge_id)
+        )
+        assert response.status_code == 200
+        assert response.json()["attempt_count"] == attempt
+        assert response.json()["status"] == (
+            "failed" if attempt == 5 else "pending"
+        )
+
+    terminal = challenge_context.client.post(
+        _verify_url(challenge_context, challenge_id)
+    )
+    assert terminal.status_code == 409
+    with challenge_context.session_factory() as session:
+        stored = session.get(VerificationChallenge, UUID(challenge_id))
+        assert stored is not None
+        assert stored.attempt_count == 5
+        assert stored.status == "failed"
+
+
+def test_temporary_dns_failure_does_not_consume_attempt(
+    challenge_context: ChallengeTestContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = challenge_context.client.post(
+        _challenge_url(challenge_context),
+        json={"method": "dns_txt"},
+    )
+    challenge_id = created.json()["id"]
+
+    class TemporaryTxtResolver:
+        def lookup_txt(self, qname: str) -> tuple[bytes, ...]:
+            raise dns.resolver.Timeout()
+
+    monkeypatch.setattr(
+        challenge_service,
+        "DnsTxtResolver",
+        TemporaryTxtResolver,
+    )
+
+    response = challenge_context.client.post(
+        _verify_url(challenge_context, challenge_id)
+    )
+
+    assert response.status_code == 503
+    with challenge_context.session_factory() as session:
+        stored = session.get(VerificationChallenge, UUID(challenge_id))
+        assert stored is not None
+        assert stored.status == "pending"
+        assert stored.attempt_count == 0
+
+
+@pytest.mark.parametrize(
+    "resolution",
+    [TemporaryInfrastructureFailure(), UnsafeDestination()],
+)
+def test_http_resolution_failures_do_not_consume_attempt_or_connect(
+    challenge_context: ChallengeTestContext,
+    monkeypatch: pytest.MonkeyPatch,
+    resolution: object,
+) -> None:
+    created = challenge_context.client.post(
+        _challenge_url(challenge_context),
+        json={"method": "http"},
+    )
+    challenge_id = created.json()["id"]
+
+    monkeypatch.setattr(
+        challenge_service,
+        "resolve_safe_addresses",
+        lambda **kwargs: resolution,
+    )
+    client_created = False
+
+    def forbidden_client() -> object:
+        nonlocal client_created
+        client_created = True
+        raise AssertionError("HTTPS client must not be constructed")
+
+    monkeypatch.setattr(challenge_service, "PinnedHttpsClient", forbidden_client)
+
+    response = challenge_context.client.post(
+        _verify_url(challenge_context, challenge_id)
+    )
+
+    assert response.status_code == (
+        503 if isinstance(resolution, TemporaryInfrastructureFailure) else 422
+    )
+    assert client_created is False
+    with challenge_context.session_factory() as session:
+        stored = session.get(VerificationChallenge, UUID(challenge_id))
+        assert stored is not None
+        assert stored.status == "pending"
+        assert stored.attempt_count == 0
+
+
+def test_http_transport_failure_does_not_consume_attempt(
+    challenge_context: ChallengeTestContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = challenge_context.client.post(
+        _challenge_url(challenge_context),
+        json={"method": "http"},
+    )
+    challenge_id = created.json()["id"]
+
+    class FakeAddressResolver:
+        def resolve_a(self, hostname: str) -> tuple[IPv4Address, ...]:
+            return (IPv4Address("1.1.1.1"),)
+
+        def resolve_aaaa(self, hostname: str) -> tuple:
+            return ()
+
+    class FailingHttpsClient:
+        def fetch_verification_file(self, *, canonical_hostname, snapshot):
+            raise PinnedHttpsTimeoutError()
+
+    monkeypatch.setattr(
+        challenge_service,
+        "DnsAddressResolver",
+        FakeAddressResolver,
+    )
+    monkeypatch.setattr(
+        challenge_service,
+        "PinnedHttpsClient",
+        FailingHttpsClient,
+    )
+
+    response = challenge_context.client.post(
+        _verify_url(challenge_context, challenge_id)
+    )
+
+    assert response.status_code == 503
+    with challenge_context.session_factory() as session:
+        stored = session.get(VerificationChallenge, UUID(challenge_id))
+        assert stored is not None
+        assert stored.status == "pending"
+        assert stored.attempt_count == 0
+
+
+def test_expired_challenge_is_persisted_before_verifier_runs(
+    challenge_context: ChallengeTestContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = challenge_context.client.post(
+        _challenge_url(challenge_context),
+        json={"method": "dns_txt"},
+    )
+    challenge_id = created.json()["id"]
+    with challenge_context.session_factory() as session:
+        stored = session.get(VerificationChallenge, UUID(challenge_id))
+        assert stored is not None
+        now = datetime.now(UTC)
+        stored.created_at = now - timedelta(minutes=31)
+        stored.expires_at = now - timedelta(seconds=1)
+        session.commit()
+
+    monkeypatch.setattr(
+        challenge_service,
+        "DnsTxtResolver",
+        lambda: pytest.fail("Expired challenge must not perform DNS lookup"),
+    )
+    response = challenge_context.client.post(
+        _verify_url(challenge_context, challenge_id)
+    )
+
+    assert response.status_code == 409
+    with challenge_context.session_factory() as session:
+        stored = session.get(VerificationChallenge, UUID(challenge_id))
+        assert stored is not None
+        assert stored.status == "expired"
+
+
+@pytest.mark.parametrize("terminal_status", ["verified", "failed", "cancelled", "expired"])
+def test_terminal_challenge_does_not_invoke_verifier(
+    challenge_context: ChallengeTestContext,
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_status: str,
+) -> None:
+    created = challenge_context.client.post(
+        _challenge_url(challenge_context),
+        json={"method": "dns_txt"},
+    )
+    challenge_id = created.json()["id"]
+    with challenge_context.session_factory() as session:
+        stored = session.get(VerificationChallenge, UUID(challenge_id))
+        assert stored is not None
+        stored.status = terminal_status
+        stored.verified_at = (
+            datetime.now(UTC) if terminal_status == "verified" else None
+        )
+        session.commit()
+
+    monkeypatch.setattr(
+        challenge_service,
+        "DnsTxtResolver",
+        lambda: pytest.fail("Terminal challenge must not perform DNS lookup"),
+    )
+    response = challenge_context.client.post(
+        _verify_url(challenge_context, challenge_id)
+    )
+
+    assert response.status_code == 409
+    with challenge_context.session_factory() as session:
+        stored = session.get(VerificationChallenge, UUID(challenge_id))
+        assert stored is not None
+        assert stored.status == terminal_status
+
+
+def test_verification_enforces_authentication_and_resource_hierarchy(
+    challenge_context: ChallengeTestContext,
+) -> None:
+    created = challenge_context.client.post(
+        _challenge_url(challenge_context),
+        json={"method": "dns_txt"},
+    )
+    challenge_id = created.json()["id"]
+    url = _verify_url(challenge_context, challenge_id)
+
+    app.dependency_overrides.pop(get_current_user)
+    assert challenge_context.client.post(url).status_code == 401
+
+    app.dependency_overrides[get_current_user] = (
+        lambda: challenge_context.foreign_owner
+    )
+    assert challenge_context.client.post(url).status_code == 404
+
+    app.dependency_overrides[get_current_user] = lambda: challenge_context.owner
+    assert challenge_context.client.post(
+        f"/projects/{challenge_context.project.id}/targets/"
+        f"{uuid4()}/challenges/{challenge_id}/verify"
+    ).status_code == 404
+    assert challenge_context.client.post(
+        f"/projects/{challenge_context.project.id}/targets/"
+        f"{challenge_context.target.id}/challenges/{uuid4()}/verify"
+    ).status_code == 404
+
+
+def test_unexpected_verifier_error_is_generic_and_does_not_consume_attempt(
+    challenge_context: ChallengeTestContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = challenge_context.client.post(
+        _challenge_url(challenge_context),
+        json={"method": "dns_txt"},
+    )
+    challenge_id = created.json()["id"]
+    sensitive_error = "unexpected sensitive proof and token_hash"
+
+    monkeypatch.setattr(
+        challenge_service,
+        "verify_dns_txt_proof",
+        lambda **kwargs: (_ for _ in ()).throw(RuntimeError(sensitive_error)),
+    )
+    response = challenge_context.client.post(
+        _verify_url(challenge_context, challenge_id)
+    )
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Verification could not be completed."
+    assert sensitive_error not in response.text
+    with challenge_context.session_factory() as session:
+        stored = session.get(VerificationChallenge, UUID(challenge_id))
+        assert stored is not None
+        assert stored.status == "pending"
+        assert stored.attempt_count == 0
+
+
+def test_verification_commit_failure_rolls_back(
+    challenge_context: ChallengeTestContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = challenge_context.client.post(
+        _challenge_url(challenge_context),
+        json={"method": "dns_txt"},
+    )
+    challenge_id = created.json()["id"]
+    monkeypatch.setattr(
+        challenge_service,
+        "verify_dns_txt_proof",
+        lambda **kwargs: challenge_service.InvalidProof(),
+    )
+    captured: dict[str, object] = {}
+
+    def failing_database_session() -> Iterator[Session]:
+        session = challenge_context.session_factory()
+        rollback = Mock(wraps=session.rollback)
+        session.commit = Mock(side_effect=SQLAlchemyError("sensitive database error"))
+        session.rollback = rollback
+        captured["rollback"] = rollback
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_db_session] = failing_database_session
+    response = challenge_context.client.post(
+        _verify_url(challenge_context, challenge_id)
+    )
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Database operation failed."
+    assert "sensitive database error" not in response.text
+    captured["rollback"].assert_called()
+    with challenge_context.session_factory() as session:
+        stored = session.get(VerificationChallenge, UUID(challenge_id))
+        assert stored is not None
+        assert stored.status == "pending"
+        assert stored.attempt_count == 0

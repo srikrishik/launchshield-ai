@@ -18,14 +18,19 @@ from app.targets.challenge_schemas import (
     ChallengeStatusResponse,
 )
 from app.targets.challenge_service import (
+    ChallengeExpiredError,
     ChallengeCreationLimitError,
+    ChallengeNotVerifiableError,
     ChallengeNotCancellableError,
     DatabaseOperationError,
     DuplicatePendingChallengeError,
     ResourceNotFoundError,
+    TemporaryVerificationError,
+    UnsafeVerificationDestinationError,
     cancel_challenge,
     create_challenge,
     get_challenge_status,
+    verify_challenge,
 )
 from app.targets.schemas import ProjectTargetCreate, ProjectTargetResponse
 
@@ -281,3 +286,52 @@ def cancel_verification_challenge(
         ) from None
     except DatabaseOperationError:
         raise _database_error(session) from None
+
+
+@router.post(
+    "/{target_id}/challenges/{challenge_id}/verify",
+    response_model=ChallengeStatusResponse,
+)
+def verify_verification_challenge(
+    project_id: UUID,
+    target_id: UUID,
+    challenge_id: UUID,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_db_session),
+) -> VerificationChallenge:
+    try:
+        return verify_challenge(
+            session,
+            project_id,
+            target_id,
+            challenge_id,
+            current_user.id,
+        )
+    except ResourceNotFoundError as error:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(error),
+        ) from None
+    except (ChallengeExpiredError, ChallengeNotVerifiableError):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Challenge is no longer pending.",
+        ) from None
+    except TemporaryVerificationError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Verification is temporarily unavailable.",
+        ) from None
+    except UnsafeVerificationDestinationError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Verification destination is not allowed.",
+        ) from None
+    except DatabaseOperationError:
+        raise _database_error(session) from None
+    except Exception:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Verification could not be completed.",
+        ) from None

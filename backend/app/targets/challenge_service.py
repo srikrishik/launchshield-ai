@@ -8,10 +8,26 @@ from sqlalchemy.orm import Session
 from app.models.project import Project
 from app.models.project_target import ProjectTarget
 from app.models.verification_challenge import VerificationChallenge
+from app.targets.dns_verifier import DnsTxtResolver, verify_dns_txt_proof
 from app.targets.challenge_tokens import (
     CHALLENGE_LIFETIME,
+    MAX_FAILED_PROOF_ATTEMPTS,
     generate_challenge_token,
     hash_challenge_token,
+)
+from app.targets.network_safety import (
+    DnsAddressResolver,
+    ValidatedAddressSnapshot,
+    resolve_safe_addresses,
+)
+from app.targets.pinned_http import PinnedHttpsClient
+from app.targets.http_verifier import verify_http_proof
+from app.targets.verification_contracts import (
+    InvalidProof,
+    TemporaryInfrastructureFailure,
+    UnsafeDestination,
+    ValidProof,
+    VerificationOutcome,
 )
 
 
@@ -42,6 +58,22 @@ class DatabaseOperationError(Exception):
 
 
 class ChallengeNotCancellableError(Exception):
+    pass
+
+
+class ChallengeNotVerifiableError(Exception):
+    pass
+
+
+class ChallengeExpiredError(Exception):
+    pass
+
+
+class TemporaryVerificationError(Exception):
+    pass
+
+
+class UnsafeVerificationDestinationError(Exception):
     pass
 
 
@@ -286,3 +318,205 @@ def cancel_challenge(
     except SQLAlchemyError:
         session.rollback()
         raise DatabaseOperationError() from None
+
+
+def _lock_owned_challenge(
+    session: Session,
+    project_id: UUID,
+    target_id: UUID,
+    challenge_id: UUID,
+    user_id: UUID,
+) -> VerificationChallenge:
+    target = _get_owned_target(
+        session,
+        project_id,
+        target_id,
+        user_id,
+        lock=False,
+    )
+    challenge = session.scalar(
+        select(VerificationChallenge)
+        .where(
+            VerificationChallenge.id == challenge_id,
+            VerificationChallenge.target_id == target.id,
+        )
+        .with_for_update()
+    )
+    if challenge is None:
+        raise ResourceNotFoundError("Challenge not found.")
+    return challenge
+
+
+def _finalize_verification(
+    session: Session,
+    project_id: UUID,
+    target_id: UUID,
+    challenge_id: UUID,
+    user_id: UUID,
+    outcome: VerificationOutcome | None,
+    *,
+    persist_expiry: bool = False,
+) -> VerificationChallenge:
+    try:
+        challenge = _lock_owned_challenge(
+            session,
+            project_id,
+            target_id,
+            challenge_id,
+            user_id,
+        )
+        if challenge.status != "pending":
+            current_status = challenge.status
+            session.rollback()
+            if current_status == "expired":
+                raise ChallengeExpiredError()
+            raise ChallengeNotVerifiableError()
+
+        now = datetime.now(UTC)
+        if (
+            persist_expiry
+            or _normalize_utc(challenge.expires_at) <= now
+        ):
+            challenge.status = "expired"
+            session.flush()
+            session.commit()
+            raise ChallengeExpiredError()
+
+        if challenge.attempt_count >= MAX_FAILED_PROOF_ATTEMPTS:
+            challenge.status = "failed"
+            session.flush()
+            session.commit()
+            raise ChallengeNotVerifiableError()
+
+        if isinstance(outcome, ValidProof):
+            challenge.status = "verified"
+            challenge.verified_at = now
+        elif isinstance(outcome, InvalidProof):
+            challenge.attempt_count += 1
+            if challenge.attempt_count >= MAX_FAILED_PROOF_ATTEMPTS:
+                challenge.status = "failed"
+        elif isinstance(outcome, TemporaryInfrastructureFailure):
+            session.rollback()
+            raise TemporaryVerificationError()
+        elif isinstance(outcome, UnsafeDestination):
+            session.rollback()
+            raise UnsafeVerificationDestinationError()
+        else:
+            session.rollback()
+            raise RuntimeError("Verification outcome was not recognized.")
+
+        session.flush()
+        session.commit()
+        return challenge
+    except (
+        ChallengeExpiredError,
+        ChallengeNotVerifiableError,
+        TemporaryVerificationError,
+        UnsafeVerificationDestinationError,
+    ):
+        raise
+    except ResourceNotFoundError:
+        session.rollback()
+        raise
+    except SQLAlchemyError:
+        session.rollback()
+        raise DatabaseOperationError() from None
+
+
+def verify_challenge(
+    session: Session,
+    project_id: UUID,
+    target_id: UUID,
+    challenge_id: UUID,
+    user_id: UUID,
+) -> VerificationChallenge:
+    try:
+        target = _get_owned_target(
+            session,
+            project_id,
+            target_id,
+            user_id,
+            lock=False,
+        )
+        challenge = session.scalar(
+            select(VerificationChallenge).where(
+                VerificationChallenge.id == challenge_id,
+                VerificationChallenge.target_id == target.id,
+            )
+        )
+        if challenge is None:
+            raise ResourceNotFoundError("Challenge not found.")
+
+        method = challenge.method
+        stored_token_digest = bytes(challenge.token_hash)
+        expires_at = _normalize_utc(challenge.expires_at)
+        hostname = target.hostname
+        challenge_status = challenge.status
+        attempt_count = challenge.attempt_count
+        session.rollback()
+    except ResourceNotFoundError:
+        session.rollback()
+        raise
+    except SQLAlchemyError:
+        session.rollback()
+        raise DatabaseOperationError() from None
+
+    if challenge_status != "pending":
+        if challenge_status == "expired":
+            raise ChallengeExpiredError()
+        raise ChallengeNotVerifiableError()
+
+    if expires_at <= datetime.now(UTC):
+        return _finalize_verification(
+            session,
+            project_id,
+            target_id,
+            challenge_id,
+            user_id,
+            None,
+            persist_expiry=True,
+        )
+
+    if attempt_count >= MAX_FAILED_PROOF_ATTEMPTS:
+        return _finalize_verification(
+            session,
+            project_id,
+            target_id,
+            challenge_id,
+            user_id,
+            None,
+        )
+
+    if method == "dns_txt":
+        outcome = verify_dns_txt_proof(
+            canonical_hostname=hostname,
+            stored_token_digest=stored_token_digest,
+            resolver=DnsTxtResolver(),
+        )
+    elif method == "http":
+        snapshot = resolve_safe_addresses(
+            canonical_hostname=hostname,
+            resolver=DnsAddressResolver(),
+        )
+        if isinstance(snapshot, (TemporaryInfrastructureFailure, UnsafeDestination)):
+            outcome = snapshot
+        elif isinstance(snapshot, ValidatedAddressSnapshot):
+            outcome = verify_http_proof(
+                canonical_hostname=hostname,
+                stored_token_digest=stored_token_digest,
+                snapshot=snapshot,
+                https_client=PinnedHttpsClient(),
+            )
+        else:
+            raise RuntimeError("Address resolution returned an unknown result.")
+    else:
+        raise RuntimeError("Stored challenge method was not recognized.")
+
+    return _finalize_verification(
+        session,
+        project_id,
+        target_id,
+        challenge_id,
+        user_id,
+        outcome,
+    )

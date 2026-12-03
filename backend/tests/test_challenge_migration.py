@@ -21,9 +21,13 @@ from app.models.project import Project
 from app.models.project_target import ProjectTarget
 from app.models.user import User
 from app.models.verification_challenge import VerificationChallenge
+from app.targets import challenge_service
 from app.targets.challenge_service import (
     ChallengeCreationLimitError,
+    ChallengeNotVerifiableError,
+    cancel_challenge,
     create_challenge,
+    verify_challenge,
 )
 
 
@@ -741,3 +745,314 @@ def test_postgresql_concurrent_creation_cannot_bypass_rolling_limit(
         challenge for challenge in recent_challenges
         if challenge.method == "http" and challenge.status == "pending"
     ]
+
+
+def _seed_postgres_verification_challenge(
+    engine,
+    *,
+    attempt_count: int = 0,
+):
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(
+        bind=engine,
+        autoflush=False,
+        autocommit=False,
+        expire_on_commit=False,
+    )
+    with factory() as session:
+        user = User(
+            email=f"verify-concurrency-{uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+            is_active=True,
+        )
+        session.add(user)
+        session.flush()
+        project = Project(
+            owner_id=user.id,
+            name="Verification concurrency test",
+            description=None,
+            target_url="https://example.com",
+        )
+        session.add(project)
+        session.flush()
+        target = ProjectTarget(project_id=project.id, hostname="example.com")
+        session.add(target)
+        session.flush()
+        challenge = VerificationChallenge(
+            target_id=target.id,
+            method="dns_txt",
+            token_hash=uuid4().bytes * 2,
+            status="pending",
+            attempt_count=attempt_count,
+            expires_at=datetime.now(UTC) + timedelta(minutes=30),
+            verified_at=None,
+            created_at=datetime.now(UTC),
+        )
+        session.add(challenge)
+        session.commit()
+        return factory, project.id, target.id, challenge.id, user.id
+
+
+@pytest.mark.skipif(
+    not RUN_CHALLENGE_CONCURRENCY,
+    reason=(
+        "Set RUN_CHALLENGE_CONCURRENCY_INTEGRATION_TEST=1 to enable "
+        "isolated PostgreSQL challenge concurrency tests."
+    ),
+)
+def test_postgresql_concurrent_invalid_verifications_cannot_exceed_attempt_limit(
+    isolated_postgres_migration_engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    factory, project_id, target_id, challenge_id, user_id = (
+        _seed_postgres_verification_challenge(
+            isolated_postgres_migration_engine,
+            attempt_count=4,
+        )
+    )
+    verification_barrier = Barrier(2)
+
+    def return_invalid_after_both_start(**kwargs):
+        verification_barrier.wait(timeout=10)
+        return challenge_service.InvalidProof()
+
+    monkeypatch.setattr(
+        challenge_service,
+        "verify_dns_txt_proof",
+        return_invalid_after_both_start,
+    )
+
+    def attempt_verification() -> str:
+        with factory() as session:
+            try:
+                challenge = verify_challenge(
+                    session,
+                    project_id,
+                    target_id,
+                    challenge_id,
+                    user_id,
+                )
+                return challenge.status
+            except ChallengeNotVerifiableError:
+                return "terminal"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _: attempt_verification(), range(2)))
+
+    assert sorted(results) == ["failed", "terminal"]
+    with factory() as session:
+        challenge = session.get(VerificationChallenge, challenge_id)
+        assert challenge is not None
+        assert challenge.status == "failed"
+        assert challenge.attempt_count == 5
+
+
+@pytest.mark.skipif(
+    not RUN_CHALLENGE_CONCURRENCY,
+    reason=(
+        "Set RUN_CHALLENGE_CONCURRENCY_INTEGRATION_TEST=1 to enable "
+        "isolated PostgreSQL challenge concurrency tests."
+    ),
+)
+def test_postgresql_cancellation_wins_over_in_flight_verification(
+    isolated_postgres_migration_engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    factory, project_id, target_id, challenge_id, user_id = (
+        _seed_postgres_verification_challenge(
+            isolated_postgres_migration_engine,
+        )
+    )
+    network_started = Event()
+    allow_network_result = Event()
+
+    def return_valid_after_release(**kwargs):
+        network_started.set()
+        if not allow_network_result.wait(timeout=10):
+            raise TimeoutError("test synchronization timed out")
+        return challenge_service.ValidProof()
+
+    monkeypatch.setattr(
+        challenge_service,
+        "verify_dns_txt_proof",
+        return_valid_after_release,
+    )
+
+    def attempt_verification() -> str:
+        with factory() as session:
+            try:
+                verify_challenge(
+                    session,
+                    project_id,
+                    target_id,
+                    challenge_id,
+                    user_id,
+                )
+                return "verified"
+            except ChallengeNotVerifiableError:
+                return "terminal"
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(attempt_verification)
+        assert network_started.wait(timeout=10)
+        with factory() as session:
+            cancelled = cancel_challenge(
+                session,
+                project_id,
+                target_id,
+                challenge_id,
+                user_id,
+            )
+            assert cancelled.status == "cancelled"
+        allow_network_result.set()
+        assert future.result(timeout=10) == "terminal"
+
+    with factory() as session:
+        challenge = session.get(VerificationChallenge, challenge_id)
+        assert challenge is not None
+        assert challenge.status == "cancelled"
+        assert challenge.attempt_count == 0
+
+
+def _run_postgresql_valid_invalid_proof_race(
+    engine,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    winner: str,
+) -> VerificationChallenge:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event, local
+
+    factory, project_id, target_id, challenge_id, user_id = (
+        _seed_postgres_verification_challenge(engine, attempt_count=4)
+    )
+    verifications_ready = Barrier(2)
+    winner_committed = Event()
+    request_context = local()
+    original_finalize = challenge_service._finalize_verification
+
+    def fake_dns_verification(**kwargs):
+        assert request_context.session.in_transaction() is False
+        verifications_ready.wait(timeout=10)
+        if request_context.role == winner:
+            return (
+                challenge_service.ValidProof()
+                if winner == "valid"
+                else challenge_service.InvalidProof()
+            )
+        return (
+            challenge_service.InvalidProof()
+            if winner == "valid"
+            else challenge_service.ValidProof()
+        )
+
+    def ordered_finalize(session, *args, **kwargs):
+        role = request_context.role
+        if role != winner and not winner_committed.wait(timeout=10):
+            raise TimeoutError("winning verification did not commit in time")
+
+        result = original_finalize(
+            session,
+            *args,
+            **kwargs,
+        )
+        if role == winner:
+            winner_committed.set()
+        return result
+
+    monkeypatch.setattr(
+        challenge_service,
+        "verify_dns_txt_proof",
+        fake_dns_verification,
+    )
+    monkeypatch.setattr(
+        challenge_service,
+        "_finalize_verification",
+        ordered_finalize,
+    )
+
+    def verify_as(role: str) -> str:
+        with factory() as session:
+            request_context.role = role
+            request_context.session = session
+            try:
+                challenge = verify_challenge(
+                    session,
+                    project_id,
+                    target_id,
+                    challenge_id,
+                    user_id,
+                )
+                return challenge.status
+            except ChallengeNotVerifiableError:
+                return "terminal"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        valid_future = executor.submit(verify_as, "valid")
+        invalid_future = executor.submit(verify_as, "invalid")
+        try:
+            valid_result = valid_future.result(timeout=15)
+            invalid_result = invalid_future.result(timeout=15)
+        finally:
+            winner_committed.set()
+
+    expected_winner_result = "verified" if winner == "valid" else "failed"
+    expected_valid_result = expected_winner_result if winner == "valid" else "terminal"
+    expected_invalid_result = expected_winner_result if winner == "invalid" else "terminal"
+    assert valid_result == expected_valid_result
+    assert invalid_result == expected_invalid_result
+
+    with factory() as session:
+        challenge = session.get(VerificationChallenge, challenge_id)
+        assert challenge is not None
+        return challenge
+
+
+@pytest.mark.skipif(
+    not RUN_CHALLENGE_CONCURRENCY,
+    reason=(
+        "Set RUN_CHALLENGE_CONCURRENCY_INTEGRATION_TEST=1 to enable "
+        "isolated PostgreSQL challenge concurrency tests."
+    ),
+)
+def test_postgresql_valid_proof_wins_race_with_fifth_invalid_proof(
+    isolated_postgres_migration_engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    challenge = _run_postgresql_valid_invalid_proof_race(
+        isolated_postgres_migration_engine,
+        monkeypatch,
+        winner="valid",
+    )
+
+    assert challenge.status == "verified"
+    assert challenge.attempt_count == 4
+    assert challenge.verified_at is not None
+
+
+@pytest.mark.skipif(
+    not RUN_CHALLENGE_CONCURRENCY,
+    reason=(
+        "Set RUN_CHALLENGE_CONCURRENCY_INTEGRATION_TEST=1 to enable "
+        "isolated PostgreSQL challenge concurrency tests."
+    ),
+)
+def test_postgresql_fifth_invalid_proof_wins_race_with_valid_proof(
+    isolated_postgres_migration_engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    challenge = _run_postgresql_valid_invalid_proof_race(
+        isolated_postgres_migration_engine,
+        monkeypatch,
+        winner="invalid",
+    )
+
+    assert challenge.status == "failed"
+    assert challenge.attempt_count == 5
+    assert challenge.verified_at is None
