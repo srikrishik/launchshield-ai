@@ -9,6 +9,7 @@ from app.auth.dependencies import get_current_user
 from app.db.session import get_db_session
 from app.models.project import Project
 from app.models.project_target import ProjectTarget
+from app.models.target_authorization import TargetAuthorization
 from app.models.user import User
 from app.models.verification_challenge import VerificationChallenge
 from app.targets.challenge_schemas import (
@@ -16,6 +17,22 @@ from app.targets.challenge_schemas import (
     ChallengeCancellationResponse,
     ChallengeCreationResponse,
     ChallengeStatusResponse,
+)
+from app.targets.authorization_schemas import (
+    AuthorizationGrantRequest,
+    AuthorizationResponse,
+    render_authorization_declaration_v1,
+)
+from app.targets.authorization_service import (
+    ActiveAuthorizationExistsError,
+    AuthorizationChallengeAlreadyUsedError,
+    AuthorizationChallengeInvalidError,
+    AuthorizationConflictError,
+    AuthorizationDatabaseError,
+    AuthorizationDeclarationNotAcceptedError,
+    AuthorizationResourceNotFoundError,
+    grant_authorization,
+    revoke_authorization,
 )
 from app.targets.challenge_service import (
     ChallengeExpiredError,
@@ -81,6 +98,30 @@ def _find_existing_target(
             ProjectTarget.project_id == project_id,
             ProjectTarget.hostname == hostname,
         )
+    )
+
+
+def _authorization_response(
+    authorization: TargetAuthorization,
+    project_name: str,
+) -> AuthorizationResponse:
+    return AuthorizationResponse(
+        id=authorization.id,
+        project_id=authorization.project_id,
+        target_id=authorization.target_id,
+        verified_challenge_id=authorization.verified_challenge_id,
+        status=authorization.status,
+        declaration_accepted=authorization.declaration_accepted,
+        declaration_version=authorization.declaration_version,
+        declaration_text=render_authorization_declaration_v1(
+            hostname=authorization.hostname,
+            project_name=project_name,
+        ),
+        hostname=authorization.hostname,
+        accepted_at=authorization.accepted_at,
+        expires_at=authorization.expires_at,
+        revoked_at=authorization.revoked_at,
+        created_at=authorization.created_at,
     )
 
 
@@ -162,6 +203,112 @@ def list_project_targets(
         raise _database_error(session) from None
 
     return list(targets)
+
+
+@router.post(
+    "/{target_id}/authorizations",
+    response_model=AuthorizationResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_target_authorization(
+    project_id: UUID,
+    target_id: UUID,
+    payload: AuthorizationGrantRequest,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_db_session),
+) -> AuthorizationResponse:
+    try:
+        authorization = grant_authorization(
+            session,
+            project_id,
+            target_id,
+            current_user.id,
+            payload.verified_challenge_id,
+            declaration_version=payload.declaration_version,
+            declaration_accepted=payload.declaration_accepted,
+        )
+    except AuthorizationResourceNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project target not found.",
+        ) from None
+    except AuthorizationDeclarationNotAcceptedError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Authorization declaration must be accepted.",
+        ) from None
+    except AuthorizationChallengeAlreadyUsedError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The verification challenge has already been used for authorization.",
+        ) from None
+    except AuthorizationChallengeInvalidError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A verified challenge for this target is required.",
+        ) from None
+    except ActiveAuthorizationExistsError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An active authorization already exists for this target.",
+        ) from None
+    except AuthorizationConflictError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Authorization conflicts with an existing record.",
+        ) from None
+    except AuthorizationDatabaseError:
+        raise _database_error(session) from None
+
+    try:
+        project = session.get(Project, authorization.project_id)
+    except SQLAlchemyError:
+        raise _database_error(session) from None
+    if project is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project not found.",
+        )
+    return _authorization_response(authorization, project.name)
+
+
+@router.delete(
+    "/{target_id}/authorizations/{authorization_id}",
+    response_model=AuthorizationResponse,
+)
+def revoke_target_authorization(
+    project_id: UUID,
+    target_id: UUID,
+    authorization_id: UUID,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_db_session),
+) -> AuthorizationResponse:
+    try:
+        authorization = revoke_authorization(
+            session,
+            project_id,
+            target_id,
+            authorization_id,
+            current_user.id,
+        )
+    except AuthorizationResourceNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Authorization not found.",
+        ) from None
+    except AuthorizationDatabaseError:
+        raise _database_error(session) from None
+
+    try:
+        project = session.get(Project, authorization.project_id)
+    except SQLAlchemyError:
+        raise _database_error(session) from None
+    if project is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project not found.",
+        )
+    return _authorization_response(authorization, project.name)
 
 
 @router.post(
