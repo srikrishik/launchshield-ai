@@ -195,7 +195,14 @@ def validate_authorization(
     owner_id: UUID,
     *,
     lock: bool = False,
+    rollback_on_database_error: bool = True,
 ) -> TargetAuthorization:
+    """Validate scoped authorization, optionally rolling back on database errors.
+
+    The default preserves existing callers' rollback behavior. Callers that set
+    this to false must provide a transaction boundary that safely rolls back a
+    failed database operation.
+    """
     try:
         statement = select(TargetAuthorization).where(
             TargetAuthorization.id == authorization_id,
@@ -234,7 +241,8 @@ def validate_authorization(
     except AuthorizationError:
         raise
     except SQLAlchemyError:
-        session.rollback()
+        if rollback_on_database_error:
+            session.rollback()
         raise AuthorizationDatabaseError() from None
 
 
