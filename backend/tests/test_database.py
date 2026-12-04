@@ -1,4 +1,5 @@
 import os
+import sys
 from unittest.mock import Mock
 
 import pytest
@@ -156,7 +157,11 @@ def test_redis_url_is_secret_in_settings_representations() -> None:
     assert str(settings.redis_url) == "**********"
 
 
-def test_redis_configuration_is_optional_for_health_check() -> None:
+def test_redis_configuration_is_optional_for_health_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("LAUNCHSHIELD_REDIS_URL", raising=False)
     settings = Settings(_env_file=None)
     assert settings.redis_url is None
 
@@ -165,6 +170,7 @@ def test_redis_configuration_is_optional_for_health_check() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"status": "healthy"}
+    assert "app.workers.celery_app" not in sys.modules
 
 
 def test_env_file_path_is_anchored_at_project_root() -> None:
