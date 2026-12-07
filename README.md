@@ -98,6 +98,34 @@ A scan stores the selected scanners, applicable target identifiers, status, and 
 
 The complete backend test command above includes the database and schema tests. Those tests use temporary SQLite files.
 
+## Verify native ZAP on the local demonstration
+
+Phase 4A uses native OWASP ZAP 2.17.1 with 64-bit Java. The supported installation bundles Automation Framework 0.62.0, Network 0.33.0, Passive Scanner 0.6.0, Passive Scan Rules 79, Report Generation 0.46.0, and OAST 0.26.0. The integration checks these versions because it relies on the installed Requestor, listener configuration, and report format. The passive plan has no OAST jobs or callback targets.
+
+From Windows CMD at the repository root, set the absolute paths for your installation. These example paths use a common Windows installation layout:
+
+```cmd
+set "ZAP_ENABLED=true"
+set "ZAP_JAVA_PATH=%ProgramFiles%\Java\jdk-25\bin\java.exe"
+set "ZAP_JAR_PATH=%ProgramFiles%\ZAP\Zed Attack Proxy\zap-2.17.1.jar"
+.venv\Scripts\python.exe -B -m backend.app.services.zap_scanner --check-plan
+.venv\Scripts\python.exe -B -m backend.app.services.zap_scanner --demo
+```
+
+The scanner is off by default. `ZAP_TIMEOUT_SECONDS` defaults to 120 seconds and `ZAP_MAX_HEAP_MB` to 512 MiB. The runner binds ZAP's proxy and built-in callback listeners to loopback, disables API mode on the proxy, and provides a per-run API key as a fallback. Native execution lacks a network isolation boundary. The timeout and heap settings do not impose operating-system resource limits.
+
+The Java subprocess environment is limited to `SystemRoot` and private run-directory values for `TEMP` and `TMP` on Windows, or `TMPDIR` on other platforms. This keeps application secrets and inherited Java and proxy overrides out of the scanner process.
+
+The harness binds to `127.0.0.1` on an assigned port and serves two fixed GET responses. It has no redirects, external resources, authentication, or state-changing actions. The scanner takes its complete target scope from this harness. Arbitrary external sites, LAN targets, and existing loopback services are outside the supported scope.
+
+The generated plan passes `-autocheck` before execution. It configures passive rules, requests the two exact pages, waits for the passive queue, and writes a Traditional JSON report. The scanner requires evidence of both requests and a report scoped to the current site before it reports completion. Native exit code `0` indicates a plan without errors or warnings, `1` indicates plan errors, and `2` indicates plan warnings. A warning or truncated set of findings produces a partial result when the report and request evidence are valid.
+
+The overall timeout covers plan validation and execution. Once Java launches the assessment plan, startup has up to 55 seconds to reach the fixture. The first accepted GET starts a separate 55-second assessment budget. The passive wait job has no internal timer, so it waits for queued and running passive work before advancing to the report. The runner terminates the owned process if either applicable deadline expires. Cleanup diagnostics appear separately from the assessment failure.
+
+The parser maps ZAP risk codes `0`, `1`, `2`, and `3` to informational, low, medium, and high, and uses unknown for unsupported or missing codes. It retains validated rule identifiers, safe metadata, and exact fixture locations, while discarding evidence, raw HTTP data, and arbitrary report text. Each run uses a private temporary ZAP home, session, plan, and report outside the repository. The demo process and fixture are stopped and their resources are cleaned up after the run.
+
+Normal automated tests use synthetic reports and mocked Java execution. They run with `.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider` and require no ZAP installation or internet access. The two ZAP commands above are explicit native checks.
+
 ## Run the frontend
 
 From the repository root on Windows, run:
@@ -112,6 +140,6 @@ Open `http://127.0.0.1:5173`. Use `npm.cmd run lint` to lint and `npm.cmd run bu
 
 ## Development status
 
-LaunchShield AI is under development. Phase 3 adds the SQLite data layer, scan and vulnerability models, and validation schemas alongside the FastAPI foundation and starter frontend. Scanner integrations, scan orchestration, AI explanations, dashboards, and reports are planned for later phases.
+LaunchShield AI is under development. Phase 4A adds native passive ZAP assessment for the controlled local demonstration alongside the SQLite data layer and FastAPI foundation. Other scanner integrations, scan orchestration, AI explanations, dashboards, and application reports are planned for later phases.
 
 Assess only sites, repositories, and files that you own or have explicit permission to assess. Scan results can help prioritize fixes. They cannot guarantee that an application is secure.

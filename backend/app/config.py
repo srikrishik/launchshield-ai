@@ -27,6 +27,11 @@ class Settings(BaseSettings):
     backend_port: int = Field(default=8000, ge=1, le=65535)
     database_url: str = Field(default="sqlite:///./launchshield.db", min_length=1, repr=False)
     frontend_origin: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:5173")
+    zap_enabled: bool = False
+    zap_java_path: Path | None = Field(default=None, repr=False)
+    zap_jar_path: Path | None = Field(default=None, repr=False)
+    zap_timeout_seconds: int = Field(default=120, ge=15, le=180)
+    zap_max_heap_mb: int = Field(default=512, ge=256, le=1024)
 
     @field_validator("frontend_origin", mode="before")
     @classmethod
