@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     zap_jar_path: Path | None = Field(default=None, repr=False)
     zap_timeout_seconds: int = Field(default=120, ge=15, le=180)
     zap_max_heap_mb: int = Field(default=512, ge=256, le=1024)
+    osv_enabled: bool = False
+    osv_executable_path: Path | None = Field(default=None, repr=False)
+    osv_timeout_seconds: int = Field(default=90, ge=5, le=180)
 
     @field_validator("frontend_origin", mode="before")
     @classmethod

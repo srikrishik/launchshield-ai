@@ -126,6 +126,26 @@ The parser maps ZAP risk codes `0`, `1`, `2`, and `3` to informational, low, med
 
 Normal automated tests use synthetic reports and mocked Java execution. They run with `.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider` and require no ZAP installation or internet access. The two ZAP commands above are explicit native checks.
 
+## Verify native OSV-Scanner on public dependencies
+
+Phase 4B uses the trusted native OSV-Scanner **2.7.1** executable. It is disabled by default. Configure its absolute path and use an explicit online opt-in after approval. The demo declares `requests==2.19.1` and `lodash==4.17.20` in temporary lockfiles. It uses those declarations for vulnerability lookups and leaves both packages uninstalled.
+
+From Windows CMD at the repository root, replace the path placeholder with the installed executable before running the approved demo.
+
+```cmd
+set "OSV_ENABLED=true"
+set "OSV_EXECUTABLE_PATH=C:\path\to\osv-scanner.exe"
+.venv\Scripts\python.exe -B -m backend.app.services.osv_scanner --demo --allow-online
+```
+
+The separate project option covers only the reviewed `requirements.txt` and `frontend/package-lock.json`. Use `--project-public --allow-online` only after separate approval to query the public project inventory. Changed project manifests require a new review because the runner checks their reviewed digests. Python inputs use bare public package names and exact pins. npm inputs use package-lock version 3, with public-registry packages and reviewed bundled packages from those parents.
+
+Each manifest is staged separately with an empty runner-owned configuration and its matching lockfile extractor. The runner uses `--no-resolve` and explicitly disables call analysis. Online lookups send public package identities to the official OSV service. The runner restricts the subprocess environment and strips unrelated manifest metadata before staging. Native execution has no operating-system network containment boundary.
+
+Native exit codes `0` and `1` are accepted only when a valid JSON report accounts for the entire staged inventory and agrees with the exit code. Code `127` reports a general error and `128` reports no packages. Diagnostics or truncated findings can produce a partial result, and invalid or missing provenance fails validation. Severity uses compatible numeric CVSS evidence or an authoritative advisory label when supported. Other cases are recorded as unknown. The integration leaves remediation unset until an applicable fix can be established.
+
+`OSV_TIMEOUT_SECONDS` defaults to 90 seconds for the overall native run. Captured output and results have explicit size limits. The runner stops its owned scanner process on timeout or capture failure and removes its private temporary files, with cleanup failures reported separately. Regular tests use synthetic JSON and mocked subprocesses and run without internet access or a local OSV-Scanner installation.
+
 ## Run the frontend
 
 From the repository root on Windows, run:
@@ -140,6 +160,6 @@ Open `http://127.0.0.1:5173`. Use `npm.cmd run lint` to lint and `npm.cmd run bu
 
 ## Development status
 
-LaunchShield AI is under development. Phase 4A adds native passive ZAP assessment for the controlled local demonstration alongside the SQLite data layer and FastAPI foundation. Other scanner integrations, scan orchestration, AI explanations, dashboards, and application reports are planned for later phases.
+LaunchShield AI is under development. Phase 4B adds native OSV assessment of approved public Python and npm dependency inventories alongside the controlled passive ZAP demonstration, SQLite data layer, and FastAPI foundation. Secret scanning, orchestration, AI explanations, dashboards, and application reports are planned for later phases.
 
 Assess only sites, repositories, and files that you own or have explicit permission to assess. Scan results can help prioritize fixes. They cannot guarantee that an application is secure.
