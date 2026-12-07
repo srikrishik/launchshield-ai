@@ -76,6 +76,28 @@ Run the backend tests from the repository root:
 
 On macOS or Linux, use `.venv/bin/python -m pytest -q`.
 
+## Initialize the local database
+
+LaunchShield AI stores scans and their vulnerability findings in SQLite. The default `DATABASE_URL=sqlite:///./launchshield.db` resolves to `launchshield.db` at the repository root. Configure `DATABASE_URL` in the environment or the optional root `.env` to use a different local SQLite file. Database files inside the repository require a `.db`, `.sqlite`, or `.sqlite3` suffix so Git ignores the database and its SQLite sidecars.
+
+From the repository root in Windows CMD, run:
+
+```cmd
+.venv\Scripts\python.exe -m backend.app.database
+```
+
+On macOS or Linux, run:
+
+```sh
+.venv/bin/python -m backend.app.database
+```
+
+SQLAlchemy's `create_all` creates missing tables and preserves existing rows. Schema changes to existing tables require a separate migration process. API startup and the process health check are independent of SQLite.
+
+A scan stores the selected scanners, applicable target identifiers, status, and UTC timestamps. Each vulnerability belongs to one scan and records its scanner, normalized and original severity, and any scanner-provided remediation. Deleting a scan also deletes its findings. Callers must sanitize target references, findings, and error summaries before persistence. The schemas validate structure, and scanner-specific secret redaction must be implemented and tested before actual Gitleaks findings are stored.
+
+The complete backend test command above includes the database and schema tests. Those tests use temporary SQLite files.
+
 ## Run the frontend
 
 From the repository root on Windows, run:
@@ -90,6 +112,6 @@ Open `http://127.0.0.1:5173`. Use `npm.cmd run lint` to lint and `npm.cmd run bu
 
 ## Development status
 
-LaunchShield AI is under development. Phase 2 provides a FastAPI foundation with application information, a process health check, and API documentation alongside the starter frontend. Database access, scanner integrations, the AI assistant, and report generation are planned for later phases.
+LaunchShield AI is under development. Phase 3 adds the SQLite data layer, scan and vulnerability models, and validation schemas alongside the FastAPI foundation and starter frontend. Scanner integrations, scan orchestration, AI explanations, dashboards, and reports are planned for later phases.
 
 Assess only sites, repositories, and files that you own or have explicit permission to assess. Scan results can help prioritize fixes. They cannot guarantee that an application is secure.
