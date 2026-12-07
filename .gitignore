@@ -1,0 +1,44 @@
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Frontend dependencies and build output
+node_modules/
+/frontend/dist/
+/frontend/.vite/
+
+# Local environment settings and SQLite data
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Generated reports, scanner output, and temporary files
+/reports/
+/scanner-output/
+*.log
+*.tmp
+*.swp
+/tmp/
+
+# Local editor and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+/Microsoft/Windows/PowerShell/ModuleAnalysisCache
